@@ -123,6 +123,44 @@ def _redshift(field, data):
         current_redshift = 0.
     return current_redshift * \
         np.ones(data["gas", "density"].shape, dtype=data["gas", "density"].dtype)
+        
+def _distance(field, data):
+    """
+    Private function for calculating the distance between the x, y, and z locations 
+    of the data and the center of the dataset. Returns distance in code_length units
+    (typically kpc?).
+    """
+    domain_center = data.ds.all_data().center
+    
+    data_x = data['index', 'x']
+    data_y = data['index', 'y']
+    data_z = data['index', 'z']
+    
+    dx = (data_x.value - domain_center[0]*np.ones(data_x.shape[0]))*data_x.units
+    dy = (data_y.value - domain_center[1]*np.ones(data_y.shape[0]))*data_y.units
+    dz = (data_z.value - domain_center[2]*np.ones(data_z.shape[0]))*data_z.units
+    
+    dist = (dx**2 + dy**2 + dz**2)**0.5
+    
+    return dist
+    
+def _flux(field, data, Lbol=3*10**39, up_bound=1e-1, low_bound=3.17e-11):
+    """
+    Private function for calculating the flux incident at the location of the data
+    within the dataset, given a bolemetric luminosity (Lbol [erg/s]) for the ionizing
+    radiation field. If the flux [erg/s/cm^2] is above/below the upper/lower bounds specified by
+    the user, the function replaces those values with the upper/lower bounds.
+    """
+    dist = _distance(field, data)*(3.086*10**21) # convert kpc to cm
+    flux = Lbol/(dist**2)
+    
+    up_arr = up_bound*np.ones(dist.shape[0])
+    low_arr = low_bound*np.ones(dist.shape[0])
+    
+    up_flux = np.where(flux<=up_bound, flux, up_arr) # replaces all fluxes above limit with limit
+    out_flux = np.where(up_flux>=low_bound, up_flux, low_arr) # replaces all fluxes below limit with limit
+    
+    return out_flux
 
 def _log_T(field, data):
     """
@@ -356,8 +394,12 @@ def add_ion_fraction_field(atom, ion, ds, ftype="gas",
         _add_field(ds, ("gas", "log_nH"), function=_log_nH, units="",
                    sampling_type=sampling_type)
 
-    if ("gas", "redshift") not in ds.derived_field_list:
-        _add_field(ds, ("gas", "redshift"), function=_redshift, units="",
+    #if ("gas", "redshift") not in ds.derived_field_list:
+    #    _add_field(ds, ("gas", "redshift"), function=_redshift, units="",
+    #               sampling_type=sampling_type)
+                   
+    if ("gas", "flux") not in ds.derived_field_list:
+        _add_field(ds, ("gas", "flux"), function=_flux, units="",
                    sampling_type=sampling_type)
 
     if ("gas", "log_T") not in ds.derived_field_list:
@@ -807,13 +849,14 @@ def _ion_fraction_field(field, data):
     elif n_parameters == 3:
         ionFraction = table_store[field_name]['fraction']
         n_param = table_store[field_name]['parameters'][0]
-        z_param = table_store[field_name]['parameters'][1]
+        #z_param = table_store[field_name]['parameters'][1]
+        f_param = table_store[field_name]['parameters'][1]
         t_param = table_store[field_name]['parameters'][2]
-        bds = [n_param.astype("=f8"), z_param.astype("=f8"), t_param.astype("=f8")]
+        bds = [n_param.astype("=f8"), f_param.astype("=f8"), t_param.astype("=f8")]
 
         interp = TrilinearFieldInterpolator(ionFraction, bds,
                                             [(ftype, "log_nH"),
-                                             (ftype, "redshift"),
+                                             (ftype, "flux"),
                                              (ftype, "log_T")],
                                             truncate=True)
 
@@ -864,7 +907,6 @@ def _add_field(ds, name, function, units, sampling_type):
         return ds.add_field(name, function=function, units=units,
                             sampling_type=sampling_type)
 
-
 def _alias_field(ds, alias_name, name):
     """
     Private function for aliasing fields that wraps the yt alias functionality.
@@ -880,21 +922,21 @@ def _alias_field(ds, alias_name, name):
     return
 
 
-def calculate_ion_fraction(ion, density, temperature, redshift, ionization_table=None):
+def calculate_ion_fraction(ion, density, temperature, flux, ionization_table=None):
     """
-    Calculate ion fraction at specified density, temperature, and redshift
+    Calculate ion fraction at specified density, temperature, and flux
 
     This simple function interpolates ion fraction values from the relevant
-    ion_balance data table for arrays of density, temperature, and redshift values.
+    ion_balance data table for arrays of density, temperature, and flux values.
 
-    Users can specify individual coordinates in density, temperature, and redshift
+    Users can specify individual coordinates in density, temperature, and flux
     or N-sized arrays to derived values in parallel.
 
     Ion fractions are calculated assuming collisional ionization and
-    photoionization in the optically thin limit from a redshift-dependent
+    photoionization in the optically thin limit from a flux-dependent
     metagalactic ionizing background using the ionization_table specified.
 
-    Trilinear interpolation is assumed across density, temperature, and redshift.
+    Trilinear interpolation is assumed across density, temperature, and flux.
 
     **Parameters**
 
@@ -911,9 +953,9 @@ def calculate_ion_fraction(ion, density, temperature, redshift, ionization_table
 
             Gas temperature in kelvin
 
-    :redshift: float or array of floats
+    :flux: float or array of floats
 
-            Redshift at which to assume the metagalactic UV background
+            Flux of the ionizing background (in ergs/s/cm^2)
 
     :ionization_table: string, optional
 
@@ -929,7 +971,7 @@ def calculate_ion_fraction(ion, density, temperature, redshift, ionization_table
     density 1e-2 cm**-3 and redshift 0.25 and temperatures 1e4K:
 
     >>> import trident
-    >>> trident.calculate_ion_fraction('Mg II', 1e-2, 1e4, 0.25)
+    >>> trident.calculate_ion_fraction('Mg II', 1e-2, 1e4, 1e-6)
 """
     if ionization_table is None:
         ionization_table = ion_table_filepath
@@ -948,22 +990,22 @@ def calculate_ion_fraction(ion, density, temperature, redshift, ionization_table
 
     ion_fraction = table_store[field]['fraction']
     n_param = table_store[field]['parameters'][0]
-    z_param = table_store[field]['parameters'][1]
+    f_param = table_store[field]['parameters'][1]
     t_param = table_store[field]['parameters'][2]
 
     # x,y,z coordinates for all ion_fractions from table
-    coords = (n_param, z_param, t_param)
+    coords = (n_param, f_param, t_param)
 
     # Convert values from user into log space to match table
     dens = np.log10(density)
     temp = np.log10(temperature)
-    reds = np.array(redshift)
+    flux = np.array(flux)
 
-    if not dens.shape == temp.shape == reds.shape:
-        raise RuntimeError("density, temperature, and redshift array sizes must be equal.")
+    if not dens.shape == temp.shape == flux.shape:
+        raise RuntimeError("density, temperature, and flux array sizes must be equal.")
 
     # user supplied values
-    arr = (dens, reds, temp)
+    arr = (dens, flux, temp)
 
     # Actually interpolate the ion fraction from the user-supplied values
     fraction = interpn(coords, ion_fraction, arr)
